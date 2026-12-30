@@ -1756,3 +1756,42 @@ figure.highlight .token.deleted {
     max-width: 100%;
   }
 }
+
+
+/* Katzes minimalist code style */
+.post-content code {
+  background: color-mix(in srgb, var(--color-text) 3%, transparent);
+  padding: 0.08em 0.25em;
+}
+
+.post-content pre,
+.post-content figure.highlight {
+  background: color-mix(in srgb, var(--color-text) 2%, transparent);
+  border: 1px solid var(--color-border-light);
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.post-content figure.highlight pre {
+  background: transparent;
+  border: none;
+}
+
+.post-content figure.highlight.plaintext {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+}
+
+.post-content figure.highlight.plaintext .gutter {
+  display: none;
+}
+
+.post-content figure.highlight.plaintext .code pre {
+  padding: 0.6em 0.8em;
+}
+
+.post-content pre.mermaid {
+  background: transparent;
+  border: none;
+}
