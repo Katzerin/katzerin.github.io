@@ -88,6 +88,29 @@
   
     <article class="post-card">
   <h2 class="post-card-title">
+    <a href="/2026/12/29/llm-inference-nondeterminism/">LLM 推理中的不确定性：成因与 Batch Invariance 实现</a>
+  </h2>
+  <div class="post-card-meta">
+    
+      <time datetime="2026-12-28T16:00:00.000Z">2026-12-29</time>
+    
+    
+  </div>
+  <div class="post-card-excerpt">
+    
+      <p>背景概述在 LLM 推理中，即使将采样参数设为 temperature=0（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。
+针对这一不可复现现象，常见的解释是「浮点数非结合性 + GPU 并发执行导致的竞争」，但文章指出这一归因并不完整，事实上：
+
+inference server 与核心 Kernel 本身是确定性的：给定完全相同的输入批次，前向传播...</p>
+    
+  </div>
+  <a class="read-more" href="/2026/12/29/llm-inference-nondeterminism/">Read More &rarr;</a>
+  
+</article>
+
+  
+    <article class="post-card">
+  <h2 class="post-card-title">
     <a href="/2026/08/15/im-anfang-war-die-tat/">Im Anfang war die Tat</a>
   </h2>
   <div class="post-card-meta">

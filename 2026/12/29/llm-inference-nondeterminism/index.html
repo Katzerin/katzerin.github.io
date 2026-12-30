@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+  <title>LLM 推理中的不确定性：成因与 Batch Invariance 实现 | Katzes Blog</title>
+  <meta name="description" content="背景概述在 LLM 推理中，即使将采样参数设为 temperature&#x3D;0（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。 针对这一不可复现现象，常见的解释是「浮点数非结合性 + GPU 并发执行导致的竞争」，但文章指出这一归因并不完整，事实上：  inference server 与核心 Kernel 本身是确定性的：给定完全相同的输入批次，前向传播">
+<meta property="og:type" content="article">
+<meta property="og:title" content="LLM 推理中的不确定性：成因与 Batch Invariance 实现">
+<meta property="og:url" content="https://katzerin.github.io/2026/12/29/llm-inference-nondeterminism/index.html">
+<meta property="og:site_name" content="Katzes Blog">
+<meta property="og:description" content="背景概述在 LLM 推理中，即使将采样参数设为 temperature&#x3D;0（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。 针对这一不可复现现象，常见的解释是「浮点数非结合性 + GPU 并发执行导致的竞争」，但文章指出这一归因并不完整，事实上：  inference server 与核心 Kernel 本身是确定性的：给定完全相同的输入批次，前向传播">
+<meta property="og:locale" content="zh_CN">
+<meta property="article:published_time" content="2026-12-28T16:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-30T08:13:35.496Z">
+<meta property="article:author" content="Katze">
+<meta property="article:tag" content="Blog">
+<meta property="article:tag" content="Katze">
+<meta name="twitter:card" content="summary">
+  <link rel="icon" href="/images/logo.svg">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-gb-web@latest/lxgwwenkaigb-regular/result.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-gb-web@latest/lxgwwenkaigb-medium/result.css">
+
+  
+  
+  
+    
+<link rel="stylesheet" href="/css/math.css">
+
+  
+  <link rel="stylesheet" href="/css/style.css?v=20261125-1">
+  
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('warmpaper-theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+<meta name="generator" content="Hexo 8.1.2"></head>
+
+<body>
+  <div class="site-wrapper">
+    <header class="site-header">
+  <div class="header-inner">
+    <a class="site-title" href="/"><img class="site-logo" src="/images/logo.svg" alt="Logo">Katzes Blog</a>
+    <button class="nav-toggle" aria-label="Toggle navigation" aria-expanded="false">
+      <span class="nav-toggle-icon"></span>
+    </button>
+    <nav class="site-nav">
+      
+        <a class="nav-link" href="/">Home</a>
+      
+        <a class="nav-link" href="/archives">Archive</a>
+      
+        <a class="nav-link" href="/musik">Musik</a>
+      
+        <a class="nav-link" href="/about">About</a>
+      
+      <button class="theme-toggle" type="button" aria-label="切换主题" title="切换主题" data-theme-state="light">
+        <svg class="icon-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+        </svg>
+        <svg class="icon-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+    </nav>
+  </div>
+</header>
+
+    <main class="main-content">
+      
+<article class="post post-has-toc">
+  <header class="post-header">
+    <h1 class="post-title">LLM 推理中的不确定性：成因与 Batch Invariance 实现</h1>
+    <div class="post-meta">
+      
+        <time datetime="2026-12-28T16:00:00.000Z">2026-12-29</time>
+      
+      
+    </div>
+  </header>
+
+  <div class="post-body-wrapper">
+    <div class="post-content">
+      <h2 id="背景概述"><a href="#背景概述" class="headerlink" title="背景概述"></a>背景概述</h2><p>在 <code>LLM</code> 推理中，即使将采样参数设为 <code>temperature=0</code>（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。</p>
+<p>针对这一不可复现现象，常见的解释是「浮点数非结合性 + <code>GPU</code> 并发执行导致的竞争」，但文章指出这一归因并不完整，事实上：</p>
+<ul>
+<li><strong><code>inference server</code> 与核心 <code>Kernel</code> 本身是确定性的</strong>：给定完全相同的输入批次，前向传播每次都会返回完全一致的结果。</li>
+<li><strong>混入其他并发的 <code>user request</code> 后，输出变得不确定</strong>：服务端瞬时负载会动态改变 <code>batch size</code>，而算子缺乏 <code>batch invariance</code>（批次不变性），最终导致同一请求在不同批次大小下产出不同结果。</li>
+</ul>
+<h2 id="前置知识"><a href="#前置知识" class="headerlink" title="前置知识"></a>前置知识</h2><p>为理解推理不确定性的成因，先回顾一些基础概念：</p>
+<ul>
+<li><code>GPU</code> 存储与计算架构：算力与访存的瓶颈在哪；</li>
+<li>数据流与 <code>Tiling</code>：算子如何通过分块与动态并行压榨硬件；</li>
+<li>归约与浮点数非结合性：并行切分顺序变化为何会导致数值偏差。</li>
+</ul>
+<h3 id="1-GPU-存储与计算架构"><a href="#1-GPU-存储与计算架构" class="headerlink" title="1. GPU 存储与计算架构"></a>1. GPU 存储与计算架构</h3><p><code>GPU</code> 的存储与计算的层级结构：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line">HBM / VRAM</span><br><span class="line">    ↕</span><br><span class="line">L2 Cache</span><br><span class="line">    ↕</span><br><span class="line">┌────────── SM（× N，SM 间不共享片上存储）──────────┐</span><br><span class="line">│  Shared Memory / SRAM                            │</span><br><span class="line">│         ↕                                        │</span><br><span class="line">│  Registers                                       │</span><br><span class="line">│         ↕                                        │</span><br><span class="line">│  CUDA Cores / Tensor Cores                       │</span><br><span class="line">└──────────────────────────────────────────────────┘</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>组件</th>
+<th>作用域</th>
+<th>量级 &#x2F; 特征</th>
+<th>核心职责</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>HBM</code></td>
+<td>全 <code>GPU</code> 共享</td>
+<td>数十 <code>GB</code>，慢（<code>DRAM</code> 工艺）</td>
+<td>存放模型权重、输入、激活值与 <code>KV Cache</code></td>
+</tr>
+<tr>
+<td><code>L2 Cache</code></td>
+<td>全 <code>GPU</code> 共享</td>
+<td>数十 <code>MB</code>，较快</td>
+<td>缓冲 <code>HBM</code> 与 <code>SM</code> 间的数据传输，减少慢速访存</td>
+</tr>
+<tr>
+<td><code>SM</code></td>
+<td>独立计算模块</td>
+<td>数十至上百个（如 <code>H100</code> 有 <code>132</code> 个）</td>
+<td>并发调度大量线程，承载片上存储与计算单元</td>
+</tr>
+<tr>
+<td><code>SRAM / Shared Memory</code></td>
+<td>单个 <code>SM</code> 内共享</td>
+<td>数百 <code>KB</code>，极快</td>
+<td>片上高速缓存，供同 <code>SM</code> 线程交换与复用数据</td>
+</tr>
+<tr>
+<td><code>Registers</code></td>
+<td>单个线程私有</td>
+<td>极小，近 <code>0</code> 延迟</td>
+<td>存放当前计算中的临时变量与中间累加值</td>
+</tr>
+<tr>
+<td><code>CUDA / Tensor Cores</code></td>
+<td><code>SM</code> 内计算单元</td>
+<td>极高算力吞吐</td>
+<td><code>CUDA Core</code> 做标量乘加；<code>Tensor Core</code> 按小块矩阵乘加（<code>LLM</code> 主力）</td>
+</tr>
+</tbody></table>
+<p>核心硬件特征：</p>
+<ul>
+<li><strong>算力远大于访存带宽</strong>：高性能算子的首要目标是减少 <code>HBM</code> 访问、尽量在片上复用数据。</li>
+<li><strong><code>SM</code> 数量众多</strong>：为了避免算力空转，算子库在不同负载下都会尽可能把所有 <code>SM</code> 塞满。</li>
+</ul>
+<h3 id="2-计算数据流与-Tiling"><a href="#2-计算数据流与-Tiling" class="headerlink" title="2. 计算数据流与 Tiling"></a>2. 计算数据流与 Tiling</h3><p>单次计算在 <code>GPU</code> 存储层级间的数据流如下：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line">HBM（读取输入分块）</span><br><span class="line">  ↓</span><br><span class="line">L2 Cache（缓存并供多 SM 共享）</span><br><span class="line">  ↓</span><br><span class="line">Shared Memory / SRAM（片上反复复用）</span><br><span class="line">  ↓</span><br><span class="line">Registers ⇄ Tensor Core（分批乘加，中间结果留在寄存器）</span><br><span class="line">  ↓</span><br><span class="line">L2 Cache → HBM（计算完成后一次性写回结果）</span><br></pre></td></tr></table></figure>
+
+<p>以矩阵乘法 <code>C[M, N] = A[M, K] × B[K, N]</code> 为例，算子通常采用 <code>Tiling</code>（分块）方式执行：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">   A [M × K]              B [K × N]              C [M × N]</span><br><span class="line">┌───────────────┐        ┌────┬────┐            ┌────┬────┐</span><br><span class="line">│ █████████████ │        │████│    │            │████│    │ ◀── Tile（分块）</span><br><span class="line">├───────────────┤   ×    │████│    │   ▲        ├────┼────┤</span><br><span class="line">│               │        │████│    │   K        │    │    │</span><br><span class="line">└───────────────┘        │████│    │   ▼        └────┴────┘</span><br><span class="line">  ◀──── K ────▶          └────┴────┘</span><br></pre></td></tr></table></figure>
+
+<p>为什么需要 <code>Tiling</code>？</p>
+<ul>
+<li><strong>降低 <code>HBM</code> 访存次数</strong>：将 <code>A</code>、<code>B</code> 按块搬入 <code>SRAM</code> 反复复用，提高算术强度，避免反复读写显存。</li>
+<li><strong>适配 <code>Tensor Core</code></strong>：硬件电路天生按小块矩阵做乘加，切分为 <code>Tile</code> 才能吃满算力。</li>
+<li><strong>动态切分动机</strong>：<code>Tile</code> 大小与并行切分方式通常不是固定的；算子库会根据输入规模（如 <code>batch size</code>）动态切换策略，以同时兼顾 <code>SRAM</code> 复用和 <code>SM</code> 利用率。</li>
+</ul>
+<h3 id="3-归约与浮点数非结合性"><a href="#3-归约与浮点数非结合性" class="headerlink" title="3. 归约与浮点数非结合性"></a>3. 归约与浮点数非结合性</h3><ul>
+<li><strong>归约（Reduction）</strong>：<code>LLM</code> 中大量核心计算都需要把一长串数累加成一个值（如矩阵乘沿 <code>K</code> 维点积、归一化行内求和、<code>Attention</code> 沿序列加权求和）。并行归约即把长链截成多段分别累加，再汇总结果。</li>
+<li><strong>浮点数非结合性</strong>：受限于有限精度，浮点数加法不满足结合律，即 <code>(a + b) + c != a + (b + c)</code>。</li>
+<li><strong>推论</strong>：<ul>
+<li>只要归约的<strong>切分边界或累加顺序</strong>发生变化，舍入误差的累积结果就会不同。</li>
+<li>在自回归解码中，单步 <code>logits</code> 的微小数值偏差可能改变 <code>argmax</code> 选出的 token，并随后续生成持续放大，形成滚雪球效应。</li>
+</ul>
+</li>
+</ul>
+<h2 id="根因分析"><a href="#根因分析" class="headerlink" title="根因分析"></a>根因分析</h2><h3 id="前向传播本身是确定性的"><a href="#前向传播本身是确定性的" class="headerlink" title="前向传播本身是确定性的"></a>前向传播本身是确定性的</h3><ul>
+<li><code>run-to-run nondeterminism</code>：用完全相同的输入重复执行同一 <code>Kernel</code> 却得到不同结果。</li>
+<li>典型来源是原子加法（<code>atomicAdd</code>）：多个 <code>SM</code> 并发对 <code>L2</code> 执行 <code>fetch-and-add</code>，最终累加顺序取决于各核心完成的先后次序。</li>
+<li>事实：<code>LLM</code> 前向传播中几乎不使用原子加法，所有核心前向 <code>Kernel</code> 本身都是 <code>run-to-run</code> 确定性的。给定完全相同的输入批次，推理服务器每次都会输出一致的结果。</li>
+</ul>
+<h3 id="真正原因：动态负载-缺乏-Batch-Invariance"><a href="#真正原因：动态负载-缺乏-Batch-Invariance" class="headerlink" title="真正原因：动态负载 + 缺乏 Batch Invariance"></a>真正原因：动态负载 + 缺乏 Batch Invariance</h3><p>LLM推理的不确定性实际来自于服务端动态组批与算子库的动态优化：</p>
+<ol>
+<li><strong>负载不确定</strong>：线上推理服务采用动态组批（Dynamic Batching）提升吞吐；从用户视角看，请求被并入多大的 <code>batch</code> 取决于服务器瞬时并发流量，是不可控的。</li>
+<li><strong>算子缺乏 <code>batch invariance</code></strong>：为了在不同 <code>batch size</code> 下填满 <code>SM</code>，底层算子库会动态切换并行归约策略（是否拆分归约维度、使用何种 <code>Tile size</code> 或切分份数）。</li>
+<li><strong>因果链条</strong>：<code>负载波动</code> → <code>batch size 变化</code> → <code>归约切分边界与累加顺序变化</code> → <code>浮点舍入偏差</code> → <code>同一请求输出不同</code>。</li>
+</ol>
+<h2 id="解法：实现-Batch-Invariant-算子"><a href="#解法：实现-Batch-Invariant-算子" class="headerlink" title="解法：实现 Batch-Invariant 算子"></a>解法：实现 Batch-Invariant 算子</h2><p>核心原则：<strong>无论 <code>batch size</code> 是多少，每个元素的归约切分边界与加法顺序都必须完全固定。</strong></p>
+<p><code>LLM</code> 前向传播中涉及归约的关键算子有三类：</p>
+<h3 id="1-RMSNorm"><a href="#1-RMSNorm" class="headerlink" title="1. RMSNorm"></a>1. RMSNorm</h3><p>对每个 token 的隐藏向量求均方根并缩放，核心归约项为行内平方和：</p>
+<p>$$y_i &#x3D; \frac{x_i}{\sqrt{\frac{1}{d}\sum_{j&#x3D;1}^{d} x_j^2 + \epsilon}} \cdot \gamma_i$$</p>
+<ul>
+<li><strong>问题</strong>：<ul>
+<li><code>batch</code> 大时：单核心处理一行。</li>
+<li><code>batch</code> 小时：为利用空闲 <code>SM</code>，库会启用 <code>Split Reduction</code> 将同一行拆给多个核心求和再合并，改变加法顺序。</li>
+</ul>
+</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">大 batch（1 SM 包干 1 行）：</span><br><span class="line">  Row 0: ████████████████████████  ──▶ SM 0（整行顺序累加）</span><br><span class="line"></span><br><span class="line">小 batch（Split Reduction 拆行并行）：</span><br><span class="line">  Row 0: ████████████  ──▶ SM 0 ─┐</span><br><span class="line">         ▓▓▓▓▓▓▓▓▓▓▓▓  ──▶ SM 1 ─┴──▶ 合并（归约顺序改变）</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>解法</strong>：强行固定「单核心处理一行」，无论 <code>batch</code> 多小都不拆分归约。</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">任意 batch（固定 1 SM 包干 1 行，绝不拆分）：</span><br><span class="line">  Row 0: ████████████████████████  ──▶ SM 0（边界与顺序恒定）</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>代价</strong>：几乎无影响（<code>RMSNorm</code> 耗时占比极小）。</li>
+</ul>
+<h3 id="2-Matrix-Multiplication"><a href="#2-Matrix-Multiplication" class="headerlink" title="2. Matrix Multiplication"></a>2. Matrix Multiplication</h3><p>线性层、MLP、QKV 投影的主力算子，核心归约项为沿 <code>K</code> 维度的向量点积累加：</p>
+<p>$$C_{i,j} &#x3D; \sum_{k&#x3D;1}^{K} A_{i,k} B_{k,j}$$</p>
+<ul>
+<li><strong>问题</strong>：底层库（如 <code>cuBLAS</code>）会根据 <code>batch size</code> 动态切换 <code>Kernel</code> 配置：<ul>
+<li>小 <code>batch</code> 时输出 <code>Tile</code> 不足以填满所有 <code>SM</code>，库会启用 <code>Split-K</code>（把每个输出 <code>Tile</code> 的 <code>K</code> 维等分给多个 <code>SM</code> 并行归约）或 <code>Stream-K</code>（把所有输出 <code>Tile</code> 的 <code>K</code> 维工作量拉平，按空闲 <code>SM</code> 数流式均分）。</li>
+<li>不同 <code>batch size</code> 下还会切换不同的 <code>Tile size</code>。</li>
+<li>以上切换都会改变点积的归约树结构与累加顺序。</li>
+</ul>
+</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line">大 batch（Data-Parallel，1 SM 算完 1 个输出 Tile 的全部 K 维）：</span><br><span class="line">  Tile C0: ┃ K0 ┃ K1 ┃ K2 ┃ K3 ┃  ──▶ SM 0 顺序累加</span><br><span class="line">  Tile C1: ┃ K0 ┃ K1 ┃ K2 ┃ K3 ┃  ──▶ SM 1 顺序累加</span><br><span class="line"></span><br><span class="line">小 batch — Split-K（把每个输出 Tile 的 K 维均匀切分给多个 SM）：</span><br><span class="line">  Tile C0: ┃ K0 ┃ K1 ┃ ──▶ SM 0 ─┐</span><br><span class="line">           ┃ K2 ┃ K3 ┃ ──▶ SM 1 ─┴──▶ 合并 C0</span><br><span class="line">  Tile C1: ┃ K0 ┃ K1 ┃ ──▶ SM 2 ─┐</span><br><span class="line">           ┃ K2 ┃ K3 ┃ ──▶ SM 3 ─┴──▶ 合并 C1</span><br><span class="line"></span><br><span class="line">小 batch — Stream-K（拉平所有 K 块，按 SM 数流式均分，跨 Tile 切分边界不对齐）：</span><br><span class="line">  例：共 8 个 K 块分给 3 个 SM（依次分配 3 / 3 / 2 块）</span><br><span class="line">  Tile C0: ┃ K0 ┃ K1 ┃ K2 ┃ ──▶ SM 0 ─┐</span><br><span class="line">           ┃ K3 ┃           ──▶ SM 1 ─┴──▶ 合并 C0（切分点在 K3）</span><br><span class="line">  Tile C1: ┃ K0 ┃ K1 ┃      ──▶ SM 1 ─┐</span><br><span class="line">           ┃ K2 ┃ K3 ┃      ──▶ SM 2 ─┴──▶ 合并 C1（切分点在 K2）</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>解法</strong>：禁用 <code>Split-K</code> &#x2F; <code>Stream-K</code> 等动态归约拆分，锁定单一的 <code>Tile size</code> 与固定 <code>Kernel</code> 配置。</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">任意 batch（锁定单一 Tile size，禁用 Split-K / Stream-K）：</span><br><span class="line">  Tile C0: ┃ K0 ┃ K1 ┃ K2 ┃ K3 ┃  ──▶ SM 0 顺序累加（固定不变）</span><br><span class="line">  Tile C1: ┃ K0 ┃ K1 ┃ K2 ┃ K3 ┃  ──▶ SM 1 顺序累加（固定不变）</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>代价</strong>：损失小 <code>batch</code> 下的极限并行优化，原文实测整体约慢 <code>20%</code>。</li>
+</ul>
+<h3 id="3-Attention"><a href="#3-Attention" class="headerlink" title="3. Attention"></a>3. Attention</h3><p>当前 token 与历史所有 token（<code>KV Cache</code>）计算相关性并沿序列维度 $L$ 加权归约，是最复杂的一类算子：</p>
+<p>$$\text{Attention}(Q, K, V) &#x3D; \text{softmax}!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$$</p>
+<p>对单个查询向量 $q$，沿历史序列长度 $L$ 的分块归约（如 <code>FlashAttention</code> 的 <code>online softmax</code>）为：</p>
+<p>$$o &#x3D; \frac{\sum_{t&#x3D;1}^{L} e^{s_t - m} v_t}{\sum_{t&#x3D;1}^{L} e^{s_t - m}}, \quad s_t &#x3D; \frac{q \cdot k_t}{\sqrt{d_k}}, \quad m &#x3D; \max_t s_t$$</p>
+<ul>
+<li><strong>问题</strong>：<ol>
+<li>动态 <code>Split-KV</code>：长上下文下，传统实现按 <code>batch size</code> 和空闲核心数决定「切分份数」（如 <code>batch=1</code> 切 <code>8</code> 份，<code>batch=4</code> 切 <code>2</code> 份），份数变化导致切分边界漂移。</li>
+<li>新旧 <code>KV</code> 分离计算：在 <code>Chunked Prefill</code> 下，历史部分在 <code>KV Cache</code> 中、当前部分在刚算出的 <code>chunk</code> 中，两者分开归约时，<code>chunk</code> 大小不同会导致拼接切分点漂移。</li>
+</ol>
+</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">1) 动态 Split-KV（固定切分份数，边界随 batch 漂移）：</span><br><span class="line">  batch=1（切 4 份）: ┃━━ L/4 ━━┃━━ L/4 ━━┃━━ L/4 ━━┃━━ L/4 ━━┃</span><br><span class="line">  batch=2（切 2 份）: ┃━━━━━━━━ L/2 ━━━━━━━━┃━━━━━━━━ L/2 ━━━━━━━━┃</span><br><span class="line"></span><br><span class="line">2) Chunked Prefill（新旧 KV 分开归约，拼接边界随 chunk 大小漂移）：</span><br><span class="line">  chunk=3: ┃━━━━━ KV Cache ━━━━━┃ + ┃ 3 ┃</span><br><span class="line">  chunk=5: ┃━━━━━ KV Cache ━━━━━┃ + ┃  5  ┃</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>解法</strong>：<ol>
+<li><code>Fixed Split-Size</code>：将「固定切几份」改为「固定每份多大」（如每 <code>256</code> 个 token 一份），使切分边界始终对齐固定倍数，与 <code>batch size</code> 无关。</li>
+<li>统一写入后再计算：先将当前 <code>chunk</code> 的 <code>K/V</code> 写入 <code>KV Cache</code>，让 <code>Attention</code> 始终面向统一的 <code>KV Cache</code> 按固定块大小归约，消除 <code>chunk</code> 尺寸影响。</li>
+</ol>
+</li>
+</ul>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">1) Fixed Split-Size（固定每份 256 tokens，切分边界恒定）：</span><br><span class="line">  batch=1: ┃ 256 ┃ 256 ┃ 256 ┃ 256 ┃ 尾块 ┃</span><br><span class="line">  batch=2: ┃ 256 ┃ 256 ┃ 256 ┃ 256 ┃ 尾块 ┃</span><br><span class="line"></span><br><span class="line">2) 先统一写入 KV Cache，再按固定块大小归约：</span><br><span class="line">  新 chunk K/V ──写入──▶ ┃ 256 ┃ 256 ┃ 256 ┃ ... ┃ ──▶ Attention</span><br></pre></td></tr></table></figure>
+
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><ul>
+<li><strong>LLM推理不确定的本质原因</strong>：并非 <code>GPU</code> 执行本身随机，而是「负载波动导致 <code>batch size</code> 变化」×「算子随 <code>batch size</code> 动态切换归约策略」×「浮点数非结合性」。</li>
+<li><strong>解法</strong>：对于前向计算中所有涉及归约的算子，放弃随 <code>batch size/ chunk</code> 动态切分带来的吞吐优化，写死所有归约的切分边界与累加顺序。</li>
+<li><strong>trade-off</strong>：用一部分吞吐&#x2F;性能损耗（原文实测约 <code>20%</code>）以及重写和维护算子的工程成本，换取 <code>100%</code> 的数值一致性（<code>Determinism</code>）。</li>
+<li><strong>工程落地</strong>：由于存在吞吐代价，工程上通常将其做成<strong>按需开启的开关</strong>：<ul>
+<li>普通线上聊天服务：追求性价比与高并发吞吐，可以不开。</li>
+<li>科研复现、严格 <code>Benchmark</code> 评测、线上 Bug 排查、<code>On-Policy RL</code> 训练：值得开启，以可控的算力代价换取彻底的比特级确定性。</li>
+</ul>
+</li>
+</ul>
+
+    </div>
+
+    
+      <nav class="toc-sidebar" aria-labelledby="toc-title">
+  <div class="toc-wrapper">
+    <span class="toc-indicator" aria-hidden="true"></span>
+    <h3 class="toc-title" id="toc-title">Contents</h3>
+    <ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E8%83%8C%E6%99%AF%E6%A6%82%E8%BF%B0"><span class="toc-text">背景概述</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%89%8D%E7%BD%AE%E7%9F%A5%E8%AF%86"><span class="toc-text">前置知识</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-GPU-%E5%AD%98%E5%82%A8%E4%B8%8E%E8%AE%A1%E7%AE%97%E6%9E%B6%E6%9E%84"><span class="toc-text">1. GPU 存储与计算架构</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-%E8%AE%A1%E7%AE%97%E6%95%B0%E6%8D%AE%E6%B5%81%E4%B8%8E-Tiling"><span class="toc-text">2. 计算数据流与 Tiling</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-%E5%BD%92%E7%BA%A6%E4%B8%8E%E6%B5%AE%E7%82%B9%E6%95%B0%E9%9D%9E%E7%BB%93%E5%90%88%E6%80%A7"><span class="toc-text">3. 归约与浮点数非结合性</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%A0%B9%E5%9B%A0%E5%88%86%E6%9E%90"><span class="toc-text">根因分析</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%89%8D%E5%90%91%E4%BC%A0%E6%92%AD%E6%9C%AC%E8%BA%AB%E6%98%AF%E7%A1%AE%E5%AE%9A%E6%80%A7%E7%9A%84"><span class="toc-text">前向传播本身是确定性的</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%9C%9F%E6%AD%A3%E5%8E%9F%E5%9B%A0%EF%BC%9A%E5%8A%A8%E6%80%81%E8%B4%9F%E8%BD%BD-%E7%BC%BA%E4%B9%8F-Batch-Invariance"><span class="toc-text">真正原因：动态负载 + 缺乏 Batch Invariance</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E8%A7%A3%E6%B3%95%EF%BC%9A%E5%AE%9E%E7%8E%B0-Batch-Invariant-%E7%AE%97%E5%AD%90"><span class="toc-text">解法：实现 Batch-Invariant 算子</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#1-RMSNorm"><span class="toc-text">1. RMSNorm</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#2-Matrix-Multiplication"><span class="toc-text">2. Matrix Multiplication</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#3-Attention"><span class="toc-text">3. Attention</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-text">总结</span></a></li></ol>
+  </div>
+</nav>
+
+    
+  </div>
+
+  
+
+  
+
+  <footer class="post-footer">
+    
+    <nav class="post-nav">
+      
+      
+        <a class="next" href="/2026/08/15/im-anfang-war-die-tat/">Im Anfang war die Tat &raquo;</a>
+      
+    </nav>
+  </footer>
+
+  
+    
+<script>
+  window.MathJax = {
+    tex: {
+      inlineMath: [['$', '$'], ['\\(', '\\)']],
+      displayMath: [['$$', '$$'], ['\\[', '\\]']],
+      processEscapes: true
+    },
+    options: {
+      // Skip the TOC sidebar and nav so heading math copied into the TOC
+      // isn't typeset a second time.
+      ignoreHtmlClass: 'toc-sidebar|site-nav',
+      enableMenu: false
+    }
+  };
+</script>
+
+<script defer
+        src="https://cdn.jsdelivr.net/npm/mathjax@4.1.2/tex-mml-chtml.js"
+        integrity="sha384-Nfw2UPOp2WaWfAjGXccSL8qKx4KWXN9NUonXtPcotBXKSqHMyNWrahYzDzIXhpTy"
+        crossorigin="anonymous"></script>
+
+  
+</article>
+
+    </main>
+    <footer class="site-footer">
+  <div class="footer-inner">
+    
+      <p>&copy; 2026 Katze</p>
+    
+    <p>Powered by <a href="https://hexo.io/" target="_blank" rel="noopener">Hexo</a> &middot; Theme <a href="https://github.com/finch-xu/hexo-theme-warmpaper" target="_blank" rel="noopener">Warmpaper</a></p>
+  </div>
+</footer>
+
+  </div>
+  <script src="/js/main.js?v=20260814-2"></script>
+</body>
+</html>
