@@ -88,11 +88,33 @@
   
     <article class="post-card">
   <h2 class="post-card-title">
-    <a href="/2026/12/29/llm-inference-nondeterminism/">LLM 推理中的不确定性：成因与 Batch Invariance 实现</a>
+    <a href="/2026/12/31/for-human-mathematics/">为了人类的数学</a>
   </h2>
   <div class="post-card-meta">
     
-      <time datetime="2026-12-28T16:00:00.000Z">2026-12-29</time>
+      <time datetime="2026-12-30T16:00:00.000Z">2026-12-31</time>
+    
+    
+  </div>
+  <div class="post-card-excerpt">
+    
+      <p>2026年我最喜欢的书是《数学觉醒》（Mathematica: A Secret World of Intuition and Curiosity）。其主要观点是，数学的核心是直觉和心理图像的建立，而非逻辑或运算。
+我们常常认为，数学的本质是语言。但凡是语言，但凡可以被编码、验证的能力，就一定会被AI吞噬——在这个时间点上，这一终末预言已成为现实。
+《数学觉醒》则认为，数学是语言的上游，是一种感官...</p>
+    
+  </div>
+  <a class="read-more" href="/2026/12/31/for-human-mathematics/">Read More &rarr;</a>
+  
+</article>
+
+  
+    <article class="post-card">
+  <h2 class="post-card-title">
+    <a href="/2026/12/21/llm-inference-nondeterminism/">LLM 推理中的不确定性</a>
+  </h2>
+  <div class="post-card-meta">
+    
+      <time datetime="2026-12-20T16:00:00.000Z">2026-12-21</time>
     
     
       <span class="separator">&middot;</span>
@@ -105,13 +127,10 @@
   </div>
   <div class="post-card-excerpt">
     
-      <p>背景概述在 LLM 推理中，即使将采样参数设为 temperature=0（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。
-针对这一不可复现现象，常见的解释是「浮点数非结合性 + GPU 并发执行导致的竞争」，但文章指出这一归因并不完整，事实上：
-
-inference server 与核心 Kernel 本身是确定性的：给定完全相同的输入批次，前向传播...</p>
+      <p>在 LLM 推理中，即使将采样参数设为 temperature=0（贪心解码），并在本地固定硬件上使用开源推理引擎，对同一请求多次执行仍可能得到不同的输出结果。</p>
     
   </div>
-  <a class="read-more" href="/2026/12/29/llm-inference-nondeterminism/">Read More &rarr;</a>
+  <a class="read-more" href="/2026/12/21/llm-inference-nondeterminism/">Read More &rarr;</a>
   
     <div class="post-card-tags">
       
